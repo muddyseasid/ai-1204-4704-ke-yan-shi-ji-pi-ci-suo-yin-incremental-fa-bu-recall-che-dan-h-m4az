@@ -9,8 +9,10 @@ from reagent_index_ops.batch_ingestor.contracts import ValidatedLotRecord
 from .contracts import DeltaBuildSummary, InvertedDeltaSegment
 from .delta_builder import (
     build_inverted_delta,
+    encode_constraint_anchor,
     encode_query_attribute_profile,
     encode_reagent_attributes,
+    expand_query_aliases,
     tokenize_chemical_text,
 )
 
@@ -54,9 +56,17 @@ class InvertedDeltaService:
         """复用化学文本分词逻辑对查询串进行词项切分。"""
         return tokenize_chemical_text(query_text)
 
+    def expand_query_aliases(self, query_text: str, tokens: list[str] | tuple[str, ...]) -> list[str]:
+        """对查询词项做俗称/缩写扩展，补齐与索引字面不重合的简称漏召。"""
+        return expand_query_aliases(query_text, tokens)
+
     def build_query_vector(self, profile: dict[str, Any] | None) -> tuple[float, ...] | None:
         """将查询侧属性偏好编码为 8 维单位向量。"""
         return encode_query_attribute_profile(profile)
+
+    def build_constraint_anchor(self, constraints: Any) -> tuple[float, ...] | None:
+        """由温控区间/危化等级上限等硬约束合成属性向量锚点。"""
+        return encode_constraint_anchor(constraints)
 
     def encode_attributes(
         self,

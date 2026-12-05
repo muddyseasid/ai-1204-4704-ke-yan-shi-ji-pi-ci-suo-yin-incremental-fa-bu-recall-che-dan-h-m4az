@@ -302,10 +302,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", help="在当前激活世代上执行试剂批次多路检索")
     p_search.add_argument("--db", required=True, help="SQLite 数据库文件路径")
     p_search.add_argument("--query", required=True, help="检索词或 CAS 号")
-    p_search.add_argument("--top-k", type=int, default=5, help="返回条数")
+    p_search.add_argument("--top-k", type=int, default=5, help="返回条数（默认首页/页大小）")
     p_search.add_argument("--query-time", default="2026-06-15T00:00:00Z", help="查询有效时刻")
     p_search.add_argument("--min-purity", type=float, default=None, help="最低纯度过滤")
     p_search.add_argument("--grade", default=None, help="纯度规格过滤")
+    p_search.add_argument("--temp-min-c", type=float, default=None, help="存储温控区间下界（摄氏度，含）")
+    p_search.add_argument("--temp-max-c", type=float, default=None, help="存储温控区间上界（摄氏度，含）")
+    p_search.add_argument("--min-hazard-level", type=int, default=None, help="危化等级下限（含，0..4）")
+    p_search.add_argument("--max-hazard-level", type=int, default=None, help="危化等级上限（含，0..4）")
+    p_search.add_argument("--page", type=int, default=1, help="页码（1 基）")
+    p_search.add_argument("--page-size", type=int, default=None, help="每页条数（默认取 --top-k）")
+    p_search.add_argument("--offset", type=int, default=None, help="偏移量分页（优先于 --page）")
+    p_search.add_argument("--limit", type=int, default=None, help="返回条数上限（offset 模式）")
+    p_search.add_argument("--cursor", default=None, help="上一页响应中的 next_cursor 续查令牌")
+    p_search.add_argument("--attribute-profile", default=None, help="属性偏好 JSON 对象或 8 维向量 JSON 数组")
+    p_search.add_argument("--preferred-vector", default=None, help="显式 8 维偏好向量 JSON 数组")
 
     return parser
 
@@ -374,6 +385,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "search":
+            attribute_profile = None
+            if getattr(args, "attribute_profile", None):
+                attribute_profile = json.loads(args.attribute_profile)
+            preferred_vector = None
+            if getattr(args, "preferred_vector", None):
+                preferred_vector = tuple(float(x) for x in json.loads(args.preferred_vector))
             response = runtime.searcher.execute_query(
                 SearchRequest(
                     query=args.query,
@@ -381,6 +398,17 @@ def main(argv: list[str] | None = None) -> int:
                     query_time=args.query_time,
                     min_purity_pct=args.min_purity,
                     required_grade=args.grade,
+                    temp_min_c=args.temp_min_c,
+                    temp_max_c=args.temp_max_c,
+                    min_hazard_level=args.min_hazard_level,
+                    max_hazard_level=args.max_hazard_level,
+                    page=args.page,
+                    page_size=args.page_size,
+                    offset=args.offset,
+                    limit=args.limit,
+                    cursor=args.cursor,
+                    attribute_profile=attribute_profile,
+                    preferred_vector=preferred_vector,
                 )
             )
             print(json.dumps(response.to_dict(), ensure_ascii=False, indent=2))

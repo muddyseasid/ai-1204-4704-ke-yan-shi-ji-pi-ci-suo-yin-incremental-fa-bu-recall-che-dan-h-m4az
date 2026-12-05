@@ -39,6 +39,17 @@ DEFAULT_POLICY: dict[str, Any] = {
         "vector_weight": 0.38,
         "softmax_temperature": 0.12,
     },
+    "recall": {
+        "mode": "union_independent",
+        "vector_independent_enabled": True,
+        "vector_recall_min_cosine": 0.35,
+        "guard": "channel_aware_quantile_rrf",
+    },
+    "pagination": {
+        "default_page_size": 5,
+        "max_page_size": 200,
+        "cursor_version": 1,
+    },
     "commit_guard": {
         "allow_window_overlap_with_flag": True,
         "max_batch_size": 5000,

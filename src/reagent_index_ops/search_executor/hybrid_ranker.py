@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -181,6 +182,127 @@ def fuse_heterogeneous_scores(
     return fused
 
 
+def _strict_ordinal_ranks(
+    score_map: dict[str, float],
+    admitted: set[str] | frozenset[str] | None = None,
+) -> dict[str, int]:
+    """在通道**实际召回**的候选内按分数严格降序分配 1-based 名次，平分按 lot_id 确定性打破。"""
+    if admitted is None:
+        admitted = set(score_map.keys())
+    ordered = sorted(
+        (str(lid), float(score_map.get(lid, 0.0))) for lid in admitted
+    )
+    ordered.sort(key=lambda kv: (-kv[1], kv[0]))
+    return {lid: idx for idx, (lid, _) in enumerate(ordered, start=1)}
+
+
+def _channel_quantiles(ranks: dict[str, int], size: int) -> dict[str, float]:
+    """严格名次映射到 [0,1] 分位数；单候选通道直接给 1.0。"""
+    if size <= 0:
+        return {}
+    if size == 1:
+        return {lid: 1.0 for lid in ranks}
+    return {lid: (size - rank) / float(size - 1) for lid, rank in ranks.items()}
+
+
+def fuse_recall_channels(
+    bm25_scores: dict[str, float],
+    vector_scores: dict[str, float],
+    bm25_admitted: set[str],
+    vector_admitted: set[str],
+    bm25_weight: float = 0.62,
+    vector_weight: float = 0.38,
+    rrf_k: int = 30,
+) -> dict[str, float]:
+    """多路独立召回后的通道感知分位数 + RRF 融合（TRAP-55 守卫）。
+
+    与 :func:`fuse_heterogeneous_scores` 的关键差异：候选来自两条**独立召回通道**
+    （倒排命中集 ∪ 属性向量独立召回集），某候选未被某通道召回时，该通道的分位与
+    RRF 贡献严格记 0，而不是用 0 分参与平分名次。由此得到结构性首位守卫：
+
+    * 仅由向量通道召回的候选，融合分上界为 ``vector_weight``（默认 0.38）；
+    * 任一倒排通道命中（BM25 严格为正）的候选至少获得倒排通道贡献，BM25 第一名
+      的融合分下界为 ``bm25_weight``（默认 0.62）。
+
+    因此放开向量独立召回补齐俗称/属性漏召时，无关向量候选（尤其是已被温控/危化
+    硬闸门挡在池外的危化品）不可能把强字面命中挤下首位。融合仍只依赖通道内名次，
+    对任意正的分数缩放保持排序不变（TRAP-50）。
+    """
+    candidates = sorted(set(bm25_scores.keys()) | set(vector_scores.keys()))
+    if not candidates:
+        return {}
+
+    bm_ranks = _strict_ordinal_ranks(bm25_scores, bm25_admitted)
+    vec_ranks = _strict_ordinal_ranks(vector_scores, vector_admitted)
+    bm_quant = _channel_quantiles(bm_ranks, len(bm_ranks))
+    vec_quant = _channel_quantiles(vec_ranks, len(vec_ranks))
+
+    k_const = max(1, int(rrf_k))
+    w_sum = max(float(bm25_weight) + float(vector_weight), 1e-9)
+    wb = float(bm25_weight) / w_sum
+    wv = float(vector_weight) / w_sum
+
+    fused: dict[str, float] = {}
+    for lid in candidates:
+        qb = bm_quant.get(lid, 0.0)
+        qv = vec_quant.get(lid, 0.0)
+        bm_rank = bm_ranks.get(lid)
+        vec_rank = vec_ranks.get(lid)
+        rrf_bm = 1.0 / (k_const + bm_rank) if bm_rank is not None else 0.0
+        rrf_vec = 1.0 / (k_const + vec_rank) if vec_rank is not None else 0.0
+        quant_component = wb * qb + wv * qv
+        rrf_component = wb * rrf_bm + wv * rrf_vec
+        fused[lid] = round(
+            0.5 * quant_component + 0.5 * (rrf_component * (k_const + 1.0)),
+            8,
+        )
+    return fused
+
+
+def empty_code_from_suppressions(
+    suppressed_tombstone: int,
+    suppressed_expiry: int,
+) -> EmptyStateCode:
+    """按 TRAP-43 既有优先级从闸门计数推导显式空态码（属性过滤不产生新空态码）。"""
+    if suppressed_tombstone > 0 and suppressed_expiry == 0:
+        return EmptyStateCode.EMPTY_POST_RECALL
+    if suppressed_expiry > 0 and suppressed_tombstone == 0:
+        return EmptyStateCode.EMPTY_EXPIRED_WINDOW
+    if suppressed_tombstone > 0:
+        return EmptyStateCode.EMPTY_POST_RECALL
+    return EmptyStateCode.EMPTY_NO_MATCH
+
+
+@dataclass(frozen=True)
+class PageRanking:
+    """单页检索的完整排序结果与分页续查边界（TRAP-56/57）。"""
+
+    empty_code: EmptyStateCode
+    hits: tuple[SearchHit, ...]
+    suppressed_tombstone: int
+    suppressed_expiry: int
+    suppressed_attribute: int
+    total_matching: int
+    page: int
+    page_size: int
+    offset: int
+    has_more: bool
+    next_after_lot: str | None
+    next_after_index: int | None
+    recall_stats: dict[str, Any] = field(default_factory=dict)
+
+
+def _resolve_page_size(top_k: int, page_size: int | None, limit: int | None, policy: dict[str, Any]) -> int:
+    if page_size and int(page_size) > 0:
+        size = int(page_size)
+    elif limit and int(limit) > 0:
+        size = int(limit)
+    else:
+        size = max(1, int(top_k))
+    max_size = int(policy.get("pagination", {}).get("max_page_size", 200) or 200)
+    return max(1, min(size, max(1, max_size)))
+
+
 def compute_safe_ir_metrics(
     ranked_lot_ids: list[str],
     relevant_lot_ids: set[str],
@@ -236,90 +358,230 @@ def compute_safe_ir_metrics(
     )
 
 
-def rank_candidates_for_query(
+def rank_query_page(
     snapshot: dict[str, Any],
     query_tokens: list[str],
     query_vector: tuple[float, ...] | None,
     query_epoch_sec: int,
     active_tombstone_lots: set[str],
     policy: dict[str, Any],
-    top_k: int,
+    *,
+    top_k: int = 5,
     min_purity_pct: float | None = None,
     required_grade: str | None = None,
+    temp_min_c: float | None = None,
+    temp_max_c: float | None = None,
+    min_hazard_level: int | None = None,
+    max_hazard_level: int | None = None,
     bm25_scale: float = 1.0,
     vector_scale: float = 1.0,
-) -> tuple[EmptyStateCode, tuple[SearchHit, ...], int, int]:
-    """在指定世代快照上执行单条确定性混合检索（无跨查询状态，保障 TRAP-53 批不变性）。"""
+    page: int = 1,
+    page_size: int | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    cursor_resume_index: int | None = None,
+    cursor_after_lot: str | None = None,
+) -> PageRanking:
+    """在指定世代快照上执行多路独立召回、硬约束过滤、守卫融合与单页切片。
+
+    召回池不再被倒排命中卡死（TRAP-55）：
+
+    * 倒排通道产出 BM25F 命中集 ``lexical_spine``；
+    * 当请求携带显式属性向量（``attribute_profile``/``preferred_vector`` 或由温控/
+      危化约束合成的锚向量）时，属性向量通道在**全量文档**上独立扫描，按余弦门槛
+      产出向量召回集，与倒排集取并集；倒排无字面重合时向量通道仍独立产出合规候选；
+    * 墓碑、半开有效期、纯度、规格、温控区间、危化等级上限作为统一硬闸门在召回
+      并集上生效（TRAP-56），任一通道都不能绕过；
+    * 融合采用通道感知分位数/RRF + 首位守卫，向量-only 候选无法把强字面命中挤下
+      首位；
+    * 分页支持 offset/page 切片与游标单向续查；游标模式沿不可变基序前进并实时
+      过闸门，保障切代/撤单并发下不重复、不漏出（TRAP-57）。
+    """
     documents: dict[str, dict[str, Any]] = snapshot.get("documents", {})
+    page_no = max(1, int(page or 1))
+    size = _resolve_page_size(top_k, page_size, limit, policy)
+    offset_echo = max(0, int(offset)) if offset is not None else (page_no - 1) * size
+    empty_page = PageRanking(
+        empty_code=EmptyStateCode.EMPTY_NO_MATCH,
+        hits=(),
+        suppressed_tombstone=0,
+        suppressed_expiry=0,
+        suppressed_attribute=0,
+        total_matching=0,
+        page=page_no,
+        page_size=size,
+        offset=offset_echo,
+        has_more=False,
+        next_after_lot=None,
+        next_after_index=None,
+        recall_stats={},
+    )
     if not documents:
-        return EmptyStateCode.EMPTY_NO_MATCH, (), 0, 0
+        return empty_page
 
     raw_bm25 = compute_bm25f_scores(snapshot, query_tokens, policy.get("bm25f", {}))
-    candidate_ids = sorted(raw_bm25.keys()) if query_tokens else sorted(documents.keys())
-    if not candidate_ids:
-        return EmptyStateCode.EMPTY_NO_MATCH, (), 0, 0
+    fusion_cfg = policy.get("fusion", {})
+    recall_cfg = policy.get("recall", {})
+    vector_independent_enabled = bool(recall_cfg.get("vector_independent_enabled", True))
+    min_cosine = float(recall_cfg.get("vector_recall_min_cosine", 0.35))
 
+    # 无显式属性意图时，DEFAULT_PREFERENCE_VECTOR 仅用于倒排候选的融合重排
+    # （保持 TRAP-50 既有行为），不驱动向量通道独立召回，避免对纯文本查询虚构候选。
+    anchor_vec = query_vector if query_vector is not None else DEFAULT_PREFERENCE_VECTOR
+    vector_recall_active = vector_independent_enabled and query_vector is not None
+
+    cos_map: dict[str, float] = {
+        lot_id: cosine_similarity(doc.get("attribute_vector", ()), anchor_vec)
+        for lot_id, doc in documents.items()
+    }
+
+    # ---- 两路独立召回的候选脊柱（闸门之前）---------------------------------
+    if query_tokens:
+        lexical_spine: set[str] = {str(lid) for lid in raw_bm25.keys()}
+    else:
+        # 空查询沿用既有语义：全量文档进入宽候选池（BM25 分为 0，融合退化为向量序）。
+        lexical_spine = set(documents.keys())
+
+    if vector_recall_active:
+        vector_admit_all = {lid for lid, cos_val in cos_map.items() if cos_val >= min_cosine}
+        spine = lexical_spine | vector_admit_all
+    else:
+        vector_admit_all = set()
+        spine = set(lexical_spine)
+
+    # ---- 统一硬合规闸门：墓碑 / 半开有效期 / 纯度 / 规格 / 温控区间 / 危化上限 ----
     suppressed_tombstone = 0
     suppressed_expiry = 0
-    eligible_ids: list[str] = []
-
-    for lot_id in candidate_ids:
+    suppressed_attribute = 0
+    gate_passed: set[str] = set()
+    for lot_id in sorted(spine):
+        doc = documents[lot_id]
         if lot_id in active_tombstone_lots:
             suppressed_tombstone += 1
             continue
-        doc = documents[lot_id]
         start_sec = int(doc["start_epoch_sec"])
         end_sec = int(doc["end_epoch_sec"])
         if not (start_sec <= query_epoch_sec < end_sec):
             suppressed_expiry += 1
             continue
         if min_purity_pct is not None and float(doc["purity_pct"]) < float(min_purity_pct):
+            suppressed_attribute += 1
             continue
-        if required_grade is not None and str(doc["grade"]).upper() != required_grade.strip().upper():
+        if required_grade is not None and str(doc["grade"]).upper() != str(required_grade).strip().upper():
+            suppressed_attribute += 1
             continue
-        eligible_ids.append(lot_id)
+        storage_temp = float(doc.get("storage_temp_c", 20.0))
+        if temp_min_c is not None and storage_temp < float(temp_min_c):
+            suppressed_attribute += 1
+            continue
+        if temp_max_c is not None and storage_temp > float(temp_max_c):
+            suppressed_attribute += 1
+            continue
+        hazard_level = int(doc.get("hazard_level", 0))
+        if min_hazard_level is not None and hazard_level < int(min_hazard_level):
+            suppressed_attribute += 1
+            continue
+        if max_hazard_level is not None and hazard_level > int(max_hazard_level):
+            suppressed_attribute += 1
+            continue
+        gate_passed.add(lot_id)
 
-    if not eligible_ids:
-        if suppressed_tombstone > 0 and suppressed_expiry == 0:
-            return EmptyStateCode.EMPTY_POST_RECALL, (), suppressed_tombstone, suppressed_expiry
-        if suppressed_expiry > 0 and suppressed_tombstone == 0:
-            return EmptyStateCode.EMPTY_EXPIRED_WINDOW, (), suppressed_tombstone, suppressed_expiry
-        if suppressed_tombstone > 0:
-            return EmptyStateCode.EMPTY_POST_RECALL, (), suppressed_tombstone, suppressed_expiry
-        return EmptyStateCode.EMPTY_NO_MATCH, (), suppressed_tombstone, suppressed_expiry
+    if not gate_passed:
+        return PageRanking(
+            empty_code=empty_code_from_suppressions(suppressed_tombstone, suppressed_expiry),
+            hits=(),
+            suppressed_tombstone=suppressed_tombstone,
+            suppressed_expiry=suppressed_expiry,
+            suppressed_attribute=suppressed_attribute,
+            total_matching=0,
+            page=page_no,
+            page_size=size,
+            offset=offset_echo,
+            has_more=False,
+            next_after_lot=None,
+            next_after_index=None,
+            recall_stats={
+                "lexical_candidate_count": len(lexical_spine),
+                "vector_recall_active": vector_recall_active,
+                "vector_admitted_count": len(vector_admit_all),
+                "spine_candidate_count": len(spine),
+                "eligible_count": 0,
+            },
+        )
 
-    anchor_vec = query_vector if query_vector is not None else DEFAULT_PREFERENCE_VECTOR
+    # ---- 通道打分与守卫融合（在完整脊柱上定序，保证游标基序稳定）--------------
     scale_b = float(bm25_scale) if float(bm25_scale) > 0 else 1.0
     scale_v = float(vector_scale) if float(vector_scale) > 0 else 1.0
+    bm_map = {lid: float(raw_bm25.get(lid, 0.0)) * scale_b for lid in spine}
+    vec_map = {lid: cos_map[lid] * scale_v for lid in spine}
+    raw_cos_map = {lid: round(cos_map[lid], 6) for lid in spine}
 
-    bm25_map: dict[str, float] = {}
-    vec_map: dict[str, float] = {}
-    raw_cos_map: dict[str, float] = {}
+    bm_admitted = {lid for lid in spine if float(raw_bm25.get(lid, 0.0)) > 0.0}
+    if vector_recall_active:
+        vec_admitted = {lid for lid in spine if cos_map[lid] >= min_cosine}
+    else:
+        # 纯文本查询：向量通道对全部倒排候选做融合重排（与历史行为一致）。
+        vec_admitted = set(spine)
 
-    for lot_id in eligible_ids:
-        doc = documents[lot_id]
-        b_score = float(raw_bm25.get(lot_id, 0.0))
-        cos_val = cosine_similarity(doc.get("attribute_vector", ()), anchor_vec)
-        bm25_map[lot_id] = b_score * scale_b
-        vec_map[lot_id] = cos_val * scale_v
-        raw_cos_map[lot_id] = round(cos_val, 6)
-
-    fusion_cfg = policy.get("fusion", {})
-    fused_map = fuse_heterogeneous_scores(
-        bm25_scores=bm25_map,
+    fused_map = fuse_recall_channels(
+        bm25_scores=bm_map,
         vector_scores=vec_map,
+        bm25_admitted=bm_admitted,
+        vector_admitted=vec_admitted,
         bm25_weight=float(fusion_cfg.get("bm25_weight", 0.62)),
         vector_weight=float(fusion_cfg.get("vector_weight", 0.38)),
         rrf_k=int(fusion_cfg.get("rrf_k", 30)),
     )
 
-    ordered_ids = sorted(eligible_ids, key=lambda lid: (-fused_map[lid], lid))
-    limited_ids = ordered_ids[: max(1, int(top_k))]
-    tau = float(fusion_cfg.get("softmax_temperature", 0.12))
-    probs = stable_softmax([fused_map[lid] for lid in limited_ids], temperature=tau)
+    base_order = sorted(spine, key=lambda lid: (-fused_map[lid], lid))
+    visible_order = [lid for lid in base_order if lid in gate_passed]
 
+    # ---- 分页切片 / 游标单向续查 -------------------------------------------
+    cursor_mode = cursor_resume_index is not None or cursor_after_lot is not None
+    if cursor_mode:
+        if cursor_after_lot is not None and cursor_after_lot in base_order:
+            start_idx = base_order.index(str(cursor_after_lot)) + 1
+        elif cursor_resume_index is not None:
+            start_idx = max(0, int(cursor_resume_index))
+        else:
+            start_idx = 0
+        start_idx = max(0, min(start_idx, len(base_order)))
+        page_ids: list[str] = []
+        last_base_idx: int | None = None
+        for idx in range(start_idx, len(base_order)):
+            lid = base_order[idx]
+            if lid not in gate_passed:
+                continue
+            page_ids.append(lid)
+            last_base_idx = idx
+            if len(page_ids) >= size:
+                break
+        offset_echo = start_idx
+        has_more = last_base_idx is not None and any(
+            base_order[j] in gate_passed for j in range(last_base_idx + 1, len(base_order))
+        )
+        next_after_index = last_base_idx if has_more else None
+        next_after_lot = page_ids[-1] if has_more and page_ids else None
+    else:
+        if offset is not None:
+            start = max(0, int(offset))
+        else:
+            start = (page_no - 1) * size
+        page_ids = visible_order[start : start + size]
+        offset_echo = start
+        has_more = start + len(page_ids) < len(visible_order)
+        if page_ids and has_more:
+            next_after_index = base_order.index(page_ids[-1])
+            next_after_lot = page_ids[-1]
+        else:
+            next_after_index = None
+            next_after_lot = None
+
+    # ---- 构造命中与页内稳定 softmax 概率 ------------------------------------
+    tau = float(fusion_cfg.get("softmax_temperature", 0.12))
+    probs = stable_softmax([fused_map[lid] for lid in page_ids], temperature=tau)
     hits: list[SearchHit] = []
-    for idx, (lot_id, prob) in enumerate(zip(limited_ids, probs), start=1):
+    for idx, (lot_id, prob) in enumerate(zip(page_ids, probs), start=1):
         doc = documents[lot_id]
         hits.append(
             SearchHit(
@@ -334,10 +596,70 @@ def rank_candidates_for_query(
                 valid_from=str(doc["valid_from"]),
                 valid_until=str(doc["valid_until"]),
                 bm25_score=round(float(raw_bm25.get(lot_id, 0.0)), 6),
-                vector_cosine=raw_cos_map[lot_id],
+                vector_cosine=raw_cos_map.get(lot_id, 0.0),
                 fused_score=fused_map[lot_id],
                 softmax_prob=prob,
             )
         )
 
-    return EmptyStateCode.OK, tuple(hits), suppressed_tombstone, suppressed_expiry
+    recall_stats = {
+        "query_token_count": len(query_tokens),
+        "lexical_candidate_count": len(lexical_spine),
+        "vector_recall_active": vector_recall_active,
+        "vector_recall_min_cosine": (min_cosine if vector_recall_active else None),
+        "vector_admitted_count": len(vector_admit_all),
+        "spine_candidate_count": len(spine),
+        "eligible_count": len(visible_order),
+        "page_returned": len(hits),
+    }
+
+    return PageRanking(
+        empty_code=EmptyStateCode.OK,
+        hits=tuple(hits),
+        suppressed_tombstone=suppressed_tombstone,
+        suppressed_expiry=suppressed_expiry,
+        suppressed_attribute=suppressed_attribute,
+        total_matching=len(visible_order),
+        page=page_no,
+        page_size=size,
+        offset=offset_echo,
+        has_more=has_more,
+        next_after_lot=next_after_lot,
+        next_after_index=next_after_index,
+        recall_stats=recall_stats,
+    )
+
+
+def rank_candidates_for_query(
+    snapshot: dict[str, Any],
+    query_tokens: list[str],
+    query_vector: tuple[float, ...] | None,
+    query_epoch_sec: int,
+    active_tombstone_lots: set[str],
+    policy: dict[str, Any],
+    top_k: int,
+    min_purity_pct: float | None = None,
+    required_grade: str | None = None,
+    bm25_scale: float = 1.0,
+    vector_scale: float = 1.0,
+) -> tuple[EmptyStateCode, tuple[SearchHit, ...], int, int]:
+    """旧版四元组入口的兼容包装：默认首页 ``top_k``，保持历史检索链行为。"""
+    ranking = rank_query_page(
+        snapshot=snapshot,
+        query_tokens=query_tokens,
+        query_vector=query_vector,
+        query_epoch_sec=query_epoch_sec,
+        active_tombstone_lots=active_tombstone_lots,
+        policy=policy,
+        top_k=top_k,
+        min_purity_pct=min_purity_pct,
+        required_grade=required_grade,
+        bm25_scale=bm25_scale,
+        vector_scale=vector_scale,
+    )
+    return (
+        ranking.empty_code,
+        ranking.hits,
+        ranking.suppressed_tombstone,
+        ranking.suppressed_expiry,
+    )

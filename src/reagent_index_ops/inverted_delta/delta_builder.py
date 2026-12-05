@@ -33,6 +33,73 @@ GRADE_SCORE_MAP: dict[str, float] = {
     "CP": 0.55,
 }
 
+# 常见中文俗称/英文缩写 -> 规范名/英文名/内部编码词。
+# 仅用于**查询期**词项扩展（索引分词保持不变），补齐「简称/俗称与索引字面不重合」
+# 的倒排漏召；属性向量独立召回通道仍负责结构化属性条件的语义召回（TRAP-55）。
+QUERY_ALIAS_EXPANSIONS: dict[str, str] = {
+    # 中文俗称 -> 规范化学名/英文名
+    "氯仿": "三氯甲烷 Chloroform CHCL3",
+    "酒精": "乙醇 Ethanol ETOH",
+    "双氧水": "过氧化氢 Hydrogen Peroxide",
+    "冰醋酸": "乙酸 Acetic Acid",
+    "冰乙酸": "乙酸 Acetic Acid",
+    "醋酸": "乙酸 Acetic Acid",
+    "烧碱": "氢氧化钠 Sodium Hydroxide",
+    "火碱": "氢氧化钠 Sodium Hydroxide",
+    "苛性钠": "氢氧化钠 Sodium Hydroxide",
+    "小苏打": "碳酸氢钠 Sodium Bicarbonate",
+    "纯碱": "碳酸钠 Sodium Carbonate",
+    "苏打": "碳酸钠 Sodium Carbonate",
+    "福尔马林": "甲醛 Formaldehyde",
+    "芒硝": "硫酸钠 Sodium Sulfate",
+    "元明粉": "硫酸钠 Sodium Sulfate",
+    "硼砂": "四硼酸钠 Borax",
+    "甘油": "丙三醇 Glycerol",
+    "石炭酸": "苯酚 Phenol",
+    # 英文/缩写俗称 -> 规范英文名与编码词（按查询词项精确匹配）
+    "mecn": "乙腈 Acetonitrile ACN",
+    "acn": "乙腈 Acetonitrile ACN",
+    "meoh": "甲醇 Methanol MEOH",
+    "etoh": "乙醇 Ethanol ETOH",
+    "dmso": "二甲基亚砜 DMSO",
+    "tris": "三羟甲基氨基甲烷 Tris Base",
+    "thf": "四氢呋喃 Tetrahydrofuran THF",
+    "dcm": "二氯甲烷 Dichloromethane DCM",
+    "ipa": "异丙醇 Isopropanol IPA",
+    "edta": "乙二胺四乙酸二钠 EDTA-2Na",
+}
+
+
+def expand_query_aliases(query_text: str, tokens: list[str] | tuple[str, ...]) -> list[str]:
+    """对查询词项做确定性的化学俗称/缩写扩展，返回去重保序的扩展词项表。
+
+    中文别名按子串命中；拉丁缩写按分词后的精确词项命中，避免 ``acn`` 误伤
+    包含该字母序列的其他词。扩展出的规范文本复用同一套化学分词器，因此能与
+    索引侧的中文二元语法/英文原子词直接对接。
+    """
+    if not query_text:
+        return list(tokens)
+    lowered = query_text.lower()
+    token_set = {str(t).lower() for t in tokens}
+    extra_texts: list[str] = []
+    for alias, canonical in QUERY_ALIAS_EXPANSIONS.items():
+        if any("一" <= ch <= "鿿" for ch in alias):
+            matched = alias in query_text
+        else:
+            matched = alias in token_set
+        if matched:
+            extra_texts.append(canonical)
+    if not extra_texts:
+        return list(tokens)
+    expanded = list(tokens)
+    seen = {str(t) for t in expanded}
+    for canonical in extra_texts:
+        for term in tokenize_chemical_text(canonical):
+            if term not in seen:
+                seen.add(term)
+                expanded.append(term)
+    return expanded
+
 
 def tokenize_chemical_text(text: str) -> list[str]:
     """对中英文化学名称、CAS 编号与纯度缩写执行确定性分词（CAS 原子保留 + 中文二元语法）。"""
@@ -127,6 +194,53 @@ def encode_query_attribute_profile(profile: dict[str, Any] | None) -> tuple[floa
         polarity_index=float(profile.get("polarity_index", 5.5)),
         supplier_tier=int(profile.get("supplier_tier", 3)),
         grade=str(profile.get("grade", "HPLC")),
+    )
+
+
+def encode_constraint_anchor(constraints: Any) -> tuple[float, ...] | None:
+    """由温控区间与危化等级上限等硬约束合成查询侧属性锚向量。
+
+    当调用方只给出结构化条件（如冷链 2..8℃、危化等级 ≤2）而未显式给出
+    ``attribute_profile`` 时，用区间中点/边界构造与文档同空间的偏好向量，
+    使属性向量通道可以在倒排无字面重合时独立召回同域候选；硬约束本身仍由
+    检索链闸门强制过滤，锚向量只负责合规集内的软排序。
+    """
+    if constraints is None:
+        return None
+    temp_min = getattr(constraints, "temp_min_c", None)
+    temp_max = getattr(constraints, "temp_max_c", None)
+    hazard_min = getattr(constraints, "min_hazard_level", None)
+    hazard_max = getattr(constraints, "max_hazard_level", None)
+    if temp_min is None and temp_max is None and hazard_min is None and hazard_max is None:
+        return None
+
+    if temp_min is not None and temp_max is not None:
+        storage_temp = (float(temp_min) + float(temp_max)) / 2.0
+    elif temp_min is not None:
+        storage_temp = float(temp_min)
+    elif temp_max is not None:
+        storage_temp = float(temp_max)
+    else:
+        storage_temp = 20.0
+
+    if hazard_max is not None:
+        hazard_level = int(hazard_max)
+    elif hazard_min is not None:
+        hazard_level = int(hazard_min)
+    else:
+        hazard_level = 1
+
+    return encode_query_attribute_profile(
+        {
+            "purity_pct": 99.5,
+            "storage_temp_c": storage_temp,
+            "hazard_level": hazard_level,
+            "pack_volume_ml": 1000.0,
+            "shelf_remaining_days": 365.0,
+            "polarity_index": 5.5,
+            "supplier_tier": 3,
+            "grade": "HPLC",
+        }
     )
 
 

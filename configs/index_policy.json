@@ -24,6 +24,19 @@
     "vector_weight": 0.38,
     "softmax_temperature": 0.12
   },
+  "recall": {
+    "mode": "union_independent",
+    "vector_independent_enabled": true,
+    "vector_recall_min_cosine": 0.35,
+    "guard": "channel_aware_quantile_rrf",
+    "comment": "倒排命中集与属性向量全量独立召回集取并集；硬约束先行过滤；通道缺席记 0 分，向量-only 候选融合分上界为 vector_weight，避免无关危化品扭曲首位"
+  },
+  "pagination": {
+    "default_page_size": 5,
+    "max_page_size": 200,
+    "cursor_version": 1,
+    "comment": "游标钉住首页不可变世代与稳定基序边界，跨页单向续查；墓碑实时过滤"
+  },
   "commit_guard": {
     "allow_window_overlap_with_flag": true,
     "max_batch_size": 5000,

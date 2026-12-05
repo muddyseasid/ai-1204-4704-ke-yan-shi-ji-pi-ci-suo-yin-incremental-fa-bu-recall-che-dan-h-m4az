@@ -129,16 +129,7 @@ def dispatch_request(
 
         if norm_method == "POST" and clean_path == "/api/search":
             payload = _parse_json_body(body_bytes)
-            req = SearchRequest(
-                query=str(payload.get("query", "")),
-                top_k=int(payload.get("top_k", 5)),
-                query_time=str(payload.get("query_time", "2026-06-15T00:00:00Z")),
-                attribute_profile=payload.get("attribute_profile"),
-                min_purity_pct=payload.get("min_purity_pct"),
-                required_grade=payload.get("required_grade"),
-                relevant_lot_ids=tuple(str(x) for x in payload.get("relevant_lot_ids", [])),
-                use_cache=bool(payload.get("use_cache", True)),
-            )
+            req = SearchRequest.from_payload(payload)
             resp = runtime.searcher.execute_query(req)
             return 200, resp.to_dict()
 
@@ -148,16 +139,7 @@ def dispatch_request(
             if not isinstance(raw_queries, list):
                 return 400, {"error": "MISSING_QUERIES", "message": "queries 字段必须为数组"}
             requests = [
-                SearchRequest(
-                    query=str(item.get("query", "")),
-                    top_k=int(item.get("top_k", 5)),
-                    query_time=str(item.get("query_time", "2026-06-15T00:00:00Z")),
-                    attribute_profile=item.get("attribute_profile"),
-                    min_purity_pct=item.get("min_purity_pct"),
-                    required_grade=item.get("required_grade"),
-                    relevant_lot_ids=tuple(str(x) for x in item.get("relevant_lot_ids", [])),
-                    use_cache=bool(item.get("use_cache", True)),
-                )
+                SearchRequest.from_payload(item)
                 for item in raw_queries
                 if isinstance(item, dict)
             ]

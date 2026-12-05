@@ -15,7 +15,7 @@
 | M3 | 世代原子提交器 (`segment_committer`) | 索引世代原子落盘、生效时间窗重叠检出与乐观锁版本号并发防覆盖 | `src/reagent_index_ops/segment_committer/contracts.py` `src/reagent_index_ops/segment_committer/commit_engine.py` `src/reagent_index_ops/segment_committer/service.py` | `tests/test_segment_committer.py` |
 | M4 | 紧急撤单规划器 (`recall_revoker`) | 问题批次墓碑写入、影响世代与批次扫描、安全回滚目标世代计算 | `src/reagent_index_ops/recall_revoker/contracts.py` `src/reagent_index_ops/recall_revoker/revocation_planner.py` `src/reagent_index_ops/recall_revoker/service.py` | `tests/test_recall_revoker.py` |
 | M5 | 线上世代切换器 (`epoch_switcher`) | 激活世代指针原子切换、回滚恢复与陈旧查询缓存指纹作废 | `src/reagent_index_ops/epoch_switcher/contracts.py` `src/reagent_index_ops/epoch_switcher/switch_controller.py` `src/reagent_index_ops/epoch_switcher/service.py` | `tests/test_epoch_switcher.py` |
-| M6 | 混合多路检索器 (`search_executor`) | 绑定激活世代与墓碑的多路召回、分位数/RRF 融合、LogSumExp 稳定化、批不变性与空态安全指标 | `src/reagent_index_ops/search_executor/contracts.py` `src/reagent_index_ops/search_executor/hybrid_ranker.py` `src/reagent_index_ops/search_executor/service.py` | `tests/test_search_executor.py` |
+| M6 | 混合多路检索器 (`search_executor`) | 绑定激活世代与墓碑的多路独立召回（倒排 + 全量属性向量）、通道感知分位数/RRF 守卫融合、温控区间与危化上限硬闸门、游标跨页续查、LogSumExp 稳定化、批不变性与空态安全指标 | `src/reagent_index_ops/search_executor/contracts.py` `src/reagent_index_ops/search_executor/hybrid_ranker.py` `src/reagent_index_ops/search_executor/pagination.py` `src/reagent_index_ops/search_executor/service.py` | `tests/test_search_executor.py` `tests/test_search_recall_pagination.py` |
 | M7 | 快照台账核验器 (`snapshot_journal`) | 发布/撤单/回滚不可变链式哈希台账与世代五维一致性核对证明 | `src/reagent_index_ops/snapshot_journal/contracts.py` `src/reagent_index_ops/snapshot_journal/ledger_verifier.py` `src/reagent_index_ops/snapshot_journal/service.py` | `tests/test_snapshot_journal.py` |
 
 ## 陷阱登记
@@ -30,6 +30,9 @@
 | TRAP-50 | BM25F 文本分与属性向量余弦分异构尺度融合采用分位数秩归一化与 RRF，任意放大某路分数倍数不改变排序 | `src/reagent_index_ops/search_executor/hybrid_ranker.py` | `tests/test_search_executor.py` |
 | TRAP-53 | 单条检索与批量拼批检索输出严格保持批不变性（Batch Invariance），批内顺序与干扰查询不污染目标排序与分数 | `src/reagent_index_ops/search_executor/hybrid_ranker.py` `src/reagent_index_ops/search_executor/service.py` | `tests/test_search_executor.py` |
 | TRAP-54 | 世代切换、紧急撤单或回滚后自动作废旧世代/旧墓碑指纹对应的查询缓存并触发重算，杜绝读到已撤单陈旧命中 | `src/reagent_index_ops/epoch_switcher/switch_controller.py` `src/reagent_index_ops/search_executor/service.py` | `tests/test_epoch_switcher.py` `tests/test_search_executor.py` |
+| TRAP-55 | 候选池不得被倒排命中卡死：显式属性意图下 8 维属性向量通道在全量快照上独立召回并与倒排集取并集；通道感知分位数/RRF 融合对未召回通道记 0，向量-only 候选融合分上界 `vector_weight`、BM25 第一名下界 `bm25_weight`，放开向量召回补齐俗称漏召的同时无关危化品不能扭曲首位；查询期俗称/缩写扩展（氯仿→三氯甲烷、MeCN→ACN）仅作用于检索词 | `src/reagent_index_ops/search_executor/hybrid_ranker.py` `src/reagent_index_ops/search_executor/pagination.py` `src/reagent_index_ops/inverted_delta/delta_builder.py` | `tests/test_search_recall_pagination.py` |
+| TRAP-56 | 温控区间 `[temp_min_c, temp_max_c]`（含端点）与危化等级上限 `max_hazard_level`（含，0..4）必须在检索链作为统一硬闸门对倒排/向量两路候选同时生效，非法区间 400；HTTP 层兼容 `temperature_max_c`/`hazard_cap`/`temp_range` 等别名并进入缓存签名 | `src/reagent_index_ops/search_executor/pagination.py` `src/reagent_index_ops/search_executor/hybrid_ranker.py` `src/reagent_index_ops/server.py` | `tests/test_search_recall_pagination.py` |
+| TRAP-57 | 跨页续查使用不透明游标钉住首页不可变世代与稳定排序基序边界，沿基序单向前进并实时套用最新墓碑；切代或撤单并发时已发批次不重复、已撤批次不漏出；`page/page_size`、`offset/limit`、`cursor` 三种分页写法与真实 ThreadingHTTPServer 多线程并发均经 `/api/search` 入口验收 | `src/reagent_index_ops/search_executor/pagination.py` `src/reagent_index_ops/search_executor/service.py` `src/reagent_index_ops/search_executor/hybrid_ranker.py` | `tests/test_search_recall_pagination.py` |
 
 ## 状态传播与持久化契约
 

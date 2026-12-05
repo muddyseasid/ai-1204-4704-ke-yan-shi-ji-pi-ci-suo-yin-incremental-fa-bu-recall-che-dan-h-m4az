@@ -15,7 +15,7 @@
 | `segment_committer` | 索引世代原子提交、分段生效时间窗重叠检测与乐观锁版本号防陈旧覆盖 |
 | `recall_revoker` | 问题试剂批次紧急撤单墓碑写入、影响世代与批次范围扫描、安全回滚目标世代计算 |
 | `epoch_switcher` | 线上索引世代原子切换、回滚恢复与陈旧查询缓存指纹主动失效 |
-| `search_executor` | 绑定激活世代与墓碑过滤的多路检索（BM25F + 属性余弦分位数/RRF 融合）、LogSumExp 稳定打分、批查询不变性执行与空命中安全处理 |
+| `search_executor` | 绑定激活世代与墓碑过滤的多路检索（BM25F + 属性余弦独立召回/分位数 RRF 守卫融合）、温控区间与危化等级上限硬闸门、游标跨页续查（切代/撤单并发不重不漏）、LogSumExp 稳定打分、批查询不变性执行与空命中安全处理 |
 | `snapshot_journal` | 索引世代发布/撤单/回滚链式哈希台账与五维一致性核对证明 |
 
 ## 快速启动
@@ -43,6 +43,24 @@ PYTHONPATH=src python3 -m reagent_index_ops.cli search --db data/reagent_index.s
 PYTHONPATH=src python3 -m reagent_index_ops.cli revoke --db data/reagent_index.sqlite3 --lot-id LOT-ACN-2026B --reason "水分超标召回"
 PYTHONPATH=src python3 -m reagent_index_ops.cli rollback --db data/reagent_index.sqlite3 --target-generation GEN-0001
 ```
+
+按简称/俗称或冷链条件检索时，向量通道可在倒排零字面命中下独立产出合规候选；温控区间与危化等级上限在检索链硬生效，游标支持跨页续查：
+
+```bash
+# 冷链 2..8℃ 且危化等级 ≤2：倒排无命中时属性向量通道独立召回
+PYTHONPATH=src python3 -m reagent_index_ops.cli search --db data/reagent_index.sqlite3 \
+  --query "冷链蛋白 俗称代号" --temp-min-c 2 --temp-max-c 8 --max-hazard-level 2 \
+  --page-size 5
+
+# 俗称扩展：「氯仿」可命中索引中的「三氯甲烷 Chloroform」批次
+PYTHONPATH=src python3 -m reagent_index_ops.cli search --db data/reagent_index.sqlite3 --query "氯仿"
+
+# 首页取 next_cursor 后跨页续查（游标钉住世代快照，撤单实时过滤）
+PYTHONPATH=src python3 -m reagent_index_ops.cli search --db data/reagent_index.sqlite3 \
+  --query "冷链" --temp-max-c 8 --max-hazard-level 2 --page-size 4 --cursor "<上一页 next_cursor>"
+```
+
+HTTP 入口同样支持上述字段（`POST /api/search`），别名兼容 `temperature_max_c`、`hazard_cap`、`temp_range`、`page_token` 等；响应包含 `total`、`has_more`、`next_cursor` 与 `recall` 通道明细。
 
 ### 3. 启动 HTTP 服务与容器部署
 
